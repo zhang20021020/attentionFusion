@@ -1,4 +1,6 @@
 import numpy as np
+import os
+from PIL import Image
 from glob import glob
 # from tqdm import tqdm_notebook as tqdm  # 已移除进度条
 from sklearn.metrics import confusion_matrix
@@ -19,6 +21,7 @@ from IPython.display import clear_output
 from UNetFormer_MMSAM import UNetFormer as MFNet
 from segmentation_loss import segmentation_loss
 from checkpoint_utils import checkpoint_state_dict
+from segmentation_visualization import export_test_comparisons
 
 
 import random
@@ -122,7 +125,25 @@ optimizer = optim.SGD(net.parameters(), lr=base_lr, momentum=0.9, weight_decay=0
 scheduler = optim.lr_scheduler.MultiStepLR(optimizer, [25, 35, 45], gamma=0.1)
 
 
-def test(net, test_ids, all=False, stride=WINDOW_SIZE[0], batch_size=BATCH_SIZE, window_size=WINDOW_SIZE):
+def save_test_images(output_dir, tile_id, prediction, ground_truth, eroded_ground_truth):
+    """Save full-size predictions and both label references using the ISPRS palette."""
+    os.makedirs(output_dir, exist_ok=True)
+    ground_truth_rgb = (convert_to_color(ground_truth) if ground_truth.ndim == 2
+                        else ground_truth[:, :, :3])
+    images = (
+        ('prediction', convert_to_color(prediction)),
+        ('ground_truth', ground_truth_rgb),
+        ('ground_truth_eroded', convert_to_color(eroded_ground_truth)),
+    )
+    for name, image in images:
+        Image.fromarray(image).save(os.path.join(output_dir, '{}_tile_{}.png'.format(name, tile_id)))
+
+
+def test(net, test_ids, all=False, stride=WINDOW_SIZE[0], batch_size=BATCH_SIZE,
+         window_size=WINDOW_SIZE, output_dir=None, comparison_options=None):
+    # Training-time validation leaves output_dir=None and does not write images.
+    if output_dir is not None:
+        os.makedirs(output_dir, exist_ok=True)
     if DATASET == 'Potsdam':
         test_images = (
             1 / 255 * np.asarray(io.imread(DATA_FOLDER.format(id))[:, :, :3], dtype='float32')
@@ -140,7 +161,7 @@ def test(net, test_ids, all=False, stride=WINDOW_SIZE[0], batch_size=BATCH_SIZE,
     all_gts   = []
 
     with torch.no_grad():
-        for img, dsm, gt, gt_e in zip(test_images, test_dsms, test_labels, eroded_labels):
+        for tile_id, img, dsm, gt, gt_e in zip(test_ids, test_images, test_dsms, test_labels, eroded_labels):
             pred = np.zeros(img.shape[:2] + (N_CLASSES,))
             norm_dsm = normalize_dsm(dsm)
 
@@ -165,6 +186,11 @@ def test(net, test_ids, all=False, stride=WINDOW_SIZE[0], batch_size=BATCH_SIZE,
                 del outs
 
             pred = np.argmax(pred, axis=-1)
+            if output_dir is not None:
+                save_test_images(output_dir, tile_id, pred, gt, gt_e)
+                if comparison_options is not None:
+                    export_test_comparisons(output_dir, DATASET, tile_id, img, norm_dsm,
+                                            gt, pred, palette, **comparison_options)
             all_preds.append(pred)
             all_gts.append(gt_e)
             clear_output()
@@ -264,18 +290,18 @@ elif MODE == 'Test':
     checkpoint = torch.load(CHECKPOINT_PATH, map_location='cpu')
     state_dict = checkpoint_state_dict(checkpoint, MODEL_OPTIONS, N_CLASSES)
     net.load_state_dict(state_dict, strict=True)
-    if DATASET == 'Vaihingen':
-        net.eval()
-        MIoU, all_preds, all_gts = test(net, test_ids, all=True, stride=32)
-        print("MIoU: ", MIoU)
-        for p, id_ in zip(all_preds, test_ids):
-            img = convert_to_color(p)
-            io.imsave('./resultsv/inference_UNetFormer_{}_tile_{}.png'.format('huge', id_), img)
-
-    elif DATASET == 'Potsdam':
-        net.eval()
-        MIoU, all_preds, all_gts = test(net, test_ids, all=True, stride=32)
-        print("MIoU: ", MIoU)
-        for p, id_ in zip(all_preds, test_ids):
-            img = convert_to_color(p)
-            io.imsave('./resultsp/inference_UNetFormer_{}_tile_{}.png'.format('base', id_), img)
+    result_dir = './resultsv' if DATASET == 'Vaihingen' else './resultsp'
+    checkpoint_name = os.path.splitext(os.path.basename(CHECKPOINT_PATH))[0]
+    output_dir = TEST_OUTPUT_DIR or os.path.join(
+        result_dir, 'test_outputs', checkpoint_name, 'stride_{}'.format(STRIDE))
+    net.eval()
+    comparison_options = dict(TEST_COMPARISON_OPTIONS)
+    comparisons_enabled = comparison_options.pop('enabled')
+    MIoU, all_preds, all_gts = test(
+        net, test_ids, all=True, stride=STRIDE, output_dir=output_dir,
+        comparison_options=comparison_options if comparisons_enabled else None)
+    print("MIoU: ", MIoU)
+    print("Segmentation images saved to:", os.path.abspath(output_dir))
+    if comparisons_enabled:
+        print("Numbered comparison figures saved to:", os.path.abspath(os.path.join(
+            output_dir, 'vis_{}'.format(comparison_options['patch_size']), DATASET + '_test')))

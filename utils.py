@@ -43,6 +43,17 @@ MODEL = 'UNetformer'
 MODE = 'Train'
 # MODE = 'Test'
 CHECKPOINT_PATH =  './resultsp/UNetformer_sup1_conf1_pan1_geo1_epoch44_0.8601.pth'
+# Test mode: empty uses resultsv/resultsp/test_outputs/<checkpoint>/stride_<STRIDE>.
+# Set a directory here to override the automatic image output location.
+TEST_OUTPUT_DIR = ''
+# Numbered DSM | TOP | Ground Truth | CGGE-Net (Ours) figures in Test mode.
+# Crop order and IDs follow decoder_FPN/train2.py, independently of STRIDE.
+TEST_COMPARISON_OPTIONS = dict(
+    enabled=True,
+    patch_size=256,
+    rows_per_figure=5,
+    save_individual_patches=True,  # Also save the matching _dsm/_rgb/_gt/_pred PNGs.
+)
 MODEL_OPTIONS = dict(
     use_category_supervision=True,
     use_confidence_fusion=True,
