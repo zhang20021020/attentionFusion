@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from DoubleSwinMambnClean import UNetFormer_TwoModal
+from dsm_geometry import GEOMETRY_WINDOWS
 from utils2 import (
     DATASET,
     DATA_FOLDER,
@@ -45,7 +46,7 @@ def extract_state_dict(checkpoint):
 def load_opt002_weights(model, weight_path, device):
     if not weight_path:
         raise ValueError(
-            "VIS_WEIGHT_PATH is empty. Set it to a mamba_opt002 checkpoint, for example: "
+            "VIS_WEIGHT_PATH is empty. Set it to a four-scale VGEM checkpoint, for example: "
             "VIS_WEIGHT_PATH=./resultsp/UNetformer_epochXX_XXXX.pth python train2.py"
         )
     if not os.path.isfile(weight_path):
@@ -95,8 +96,8 @@ def gradcam_from_feature(feature, gradient, out_size):
 
 
 def branch_modules(model, scale):
-    if scale not in {"low", "mid", "high"}:
-        raise ValueError("VIS_CAM_SCALE must be one of: low, mid, high.")
+    if scale not in model.encoder.scales:
+        raise ValueError("VIS_CAM_SCALE must be one of: low, mid, deep, high.")
     return (
         getattr(model.encoder, "to256_rgb_{}".format(scale)),
         getattr(model.encoder, "to256_dsm_{}".format(scale)),
@@ -229,7 +230,9 @@ def main():
         raise RuntimeError("CUDA is required for mamba_opt002 visualization.")
 
     device = torch.device("cuda:0")
-    model = UNetFormer_TwoModal(num_classes=N_CLASSES).to(device)
+    model = UNetFormer_TwoModal(
+        num_classes=N_CLASSES, pretrained=False, geometry_windows=GEOMETRY_WINDOWS[DATASET]
+    ).to(device)
     print("[*] Loading mamba_opt002 weights: {}".format(VIS_WEIGHT_PATH))
     load_opt002_weights(model, VIS_WEIGHT_PATH, device)
 

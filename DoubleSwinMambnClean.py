@@ -10,6 +10,8 @@ from safetensors.torch import load_file
 import cv2
 from mamba_ssm import Mamba
 from PyramidMamba import ManBaBlock
+from dsm_geometry import DSMGeometryBranch, GEOMETRY_WINDOWS
+from vegetation_supervision import VegetationAuxHead
 import copy
 
 class Norm2d(nn.Module):
@@ -872,7 +874,7 @@ class SpatialGatedSkipFusion(nn.Module):
 
 class PathAggregationNetwork(nn.Module):
     """
-    Bidirectional path aggregation for low, mid and high feature maps.
+    Bidirectional aggregation at strides 4 (low), 8 (mid), 16 (deep), 32 (high).
 
     The top-down path propagates deep semantics to shallow features. The
     bottom-up path then sends localization details back to deep features.
@@ -882,14 +884,18 @@ class PathAggregationNetwork(nn.Module):
 
         self.lateral_low = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
         self.lateral_mid = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.lateral_deep = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
         self.lateral_high = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
 
+        self.top_down_deep = self._refine_block(channels)
         self.top_down_mid = self._refine_block(channels)
         self.top_down_low = self._refine_block(channels)
 
         self.down_low = self._downsample_block(channels)
         self.down_mid = self._downsample_block(channels)
+        self.down_deep = self._downsample_block(channels)
         self.bottom_up_mid = self._refine_block(channels)
+        self.bottom_up_deep = self._refine_block(channels)
         self.bottom_up_high = self._refine_block(channels)
 
         self.apply(self._init_weights)
@@ -921,25 +927,27 @@ class PathAggregationNetwork(nn.Module):
             )
         return source
 
-    def forward(self, low, mid, high):
+    def forward(self, low, mid, deep, high):
         c_low = self.lateral_low(low)
         c_mid = self.lateral_mid(mid)
-        c_high = self.lateral_high(high)
+        c_deep = self.lateral_deep(deep)
 
-        # Top-down path: high -> mid -> low.
-        p_high = c_high
-        p_mid = self.top_down_mid(c_mid + self._resize_like(p_high, c_mid))
+        p_high = self.lateral_high(high)
+        p_deep = self.top_down_deep(c_deep + self._resize_like(p_high, c_deep))
+        p_mid = self.top_down_mid(c_mid + self._resize_like(p_deep, c_mid))
         p_low = self.top_down_low(c_low + self._resize_like(p_mid, c_low))
 
-        # Bottom-up path: low -> mid -> high.
         n_mid = self.bottom_up_mid(
             p_mid + self._resize_like(self.down_low(p_low), p_mid)
         )
+        n_deep = self.bottom_up_deep(
+            p_deep + self._resize_like(self.down_mid(n_mid), p_deep)
+        )
         n_high = self.bottom_up_high(
-            p_high + self._resize_like(self.down_mid(n_mid), p_high)
+            p_high + self._resize_like(self.down_deep(n_deep), p_high)
         )
 
-        return p_low, n_mid, n_high
+        return p_low, n_mid, n_deep, n_high
 
     @staticmethod
     def _init_weights(module):
@@ -950,21 +958,18 @@ class PathAggregationNetwork(nn.Module):
 
 
 class PMDecoder(nn.Module):
-    """
-    只保留两项有效改动：
-    1) 增加中间尺度
-    2) skip 连接改为门控融合
-    """
+    """Residual Mamba at stride 32, followed by three gated skip connections."""
     def __init__(self,
                  in_chs_low: int = 256,
                  in_chs_mid: int = 256,
+                 in_chs_deep: int = 256,
                  in_chs_high: int = 256,
                  decoder_channels: int = 128,
                  num_classes: int = 6,
                  last_feat_size: int = 16):
         super().__init__()
 
-        # 三层特征先统一到 decoder_channels
+        # 四层特征先统一到 decoder_channels
         self.low_proj = nn.Sequential(
             nn.Conv2d(in_chs_low, decoder_channels, kernel_size=1, bias=False),
             nn.BatchNorm2d(decoder_channels),
@@ -972,6 +977,11 @@ class PMDecoder(nn.Module):
         )
         self.mid_proj = nn.Sequential(
             nn.Conv2d(in_chs_mid, decoder_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(decoder_channels),
+            nn.GELU()
+        )
+        self.deep_proj = nn.Sequential(
+            nn.Conv2d(in_chs_deep, decoder_channels, kernel_size=1, bias=False),
             nn.BatchNorm2d(decoder_channels),
             nn.GELU()
         )
@@ -990,23 +1000,10 @@ class PMDecoder(nn.Module):
             last_feat_size=last_feat_size
         )
 
-        # high -> mid
-        self.up_high_to_mid = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),
-            nn.Conv2d(decoder_channels, decoder_channels, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(decoder_channels),
-            nn.GELU()
-        )
-
-        # mid -> low
-        self.up_mid_to_low = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),
-            nn.Conv2d(decoder_channels, decoder_channels, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(decoder_channels),
-            nn.GELU()
-        )
-
-        # 用升级后的门控 skip 融合替代简单相加
+        self.up_high_to_deep = self._up_block(decoder_channels)
+        self.up_deep_to_mid = self._up_block(decoder_channels)
+        self.up_mid_to_low = self._up_block(decoder_channels)
+        self.fuse_deep = SpatialGatedSkipFusion(decoder_channels)
         self.fuse_mid = SpatialGatedSkipFusion(decoder_channels)
         self.fuse_low = SpatialGatedSkipFusion(decoder_channels)
 
@@ -1019,28 +1016,30 @@ class PMDecoder(nn.Module):
 
         self.apply(self._init_weights)
 
-    def forward(self, x_low, x_mid, x_high):
+    @staticmethod
+    def _up_block(channels):
+        return nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.GELU()
+        )
+
+    @staticmethod
+    def _up_fuse(x, skip, conv, fuse):
+        x = F.interpolate(x, size=skip.shape[-2:], mode='bilinear', align_corners=False)
+        return fuse(conv(x), skip)
+
+    def forward(self, x_low, x_mid, x_deep, x_high):
         x_low  = self.low_proj(x_low)
         x_mid  = self.mid_proj(x_mid)
+        x_deep = self.deep_proj(x_deep)
         x_high = self.high_proj(x_high)
 
-        # deepest feature
         x = self.b3(x_high)
-
-        # high -> mid
-        x = self.up_high_to_mid(x)
-        if x.shape[-2:] != x_mid.shape[-2:]:
-            x = F.interpolate(x, size=x_mid.shape[-2:], mode='bilinear', align_corners=False)
-        x = self.fuse_mid(x, x_mid)
-
-        # mid -> low
-        x = self.up_mid_to_low(x)
-        if x.shape[-2:] != x_low.shape[-2:]:
-            x = F.interpolate(x, size=x_low.shape[-2:], mode='bilinear', align_corners=False)
-        x = self.fuse_low(x, x_low)
-
-        out = self.seg_head(x)
-        return out
+        x = self._up_fuse(x, x_deep, self.up_high_to_deep, self.fuse_deep)
+        x = self._up_fuse(x, x_mid, self.up_deep_to_mid, self.fuse_mid)
+        x = self._up_fuse(x, x_low, self.up_mid_to_low, self.fuse_low)
+        return self.seg_head(x)
 
     @staticmethod
     def _init_weights(m):
@@ -1050,54 +1049,39 @@ class PMDecoder(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
 class TwoBranchBackbone(nn.Module):
-    """
-    RGB / DSM 两路骨干，输出 three scales:
-        low  : 浅层特征
-        mid  : 中间层特征
-        high : 深层特征
+    """RGB and DSM encoders with VGEM before shared CBAM at four scales."""
 
-    这里只保留你原来的同尺度静态融合（CBAMFusion），
-    不再引入编码端额外门控实验。
-    """
+    scales = ("low", "mid", "deep", "high")
+
     def __init__(self,
                  backbone_name='convnext_base',
                  pretrained=True,
-                 out_indices=(0, 1, 3),
+                 out_indices=(0, 1, 2, 3),
                  out_ch=256,
-                 weight_path='/home/zhangben/mamba/attentionFusion/weights/convnext/convnext_base.pth'):
+                 weight_path='/home/zhangben/mamba/attentionFusion/weights/convnext/convnext_base.pth',
+                 geometry_windows=GEOMETRY_WINDOWS["Potsdam"]):
         super().__init__()
 
-        self.rgb_backbone = timm.create_model(
-            backbone_name,
+        config = dict(
             features_only=True,
             pretrained=pretrained,
-            pretrained_cfg_overlay=dict(file=weight_path) if weight_path else None,
+            pretrained_cfg_overlay=dict(file=weight_path) if pretrained and weight_path else None,
             out_indices=out_indices,
-            in_chans=3
         )
+        self.rgb_backbone = timm.create_model(backbone_name, in_chans=3, **config)
+        self.dsm_backbone = timm.create_model(backbone_name, in_chans=1, **config)
 
-        self.dsm_backbone = timm.create_model(
-            backbone_name,
-            features_only=True,
-            pretrained=pretrained,
-            pretrained_cfg_overlay=dict(file=weight_path) if weight_path else None,
-            out_indices=out_indices,
-            in_chans=1
-        )
+        for modality, backbone in (("rgb", self.rgb_backbone), ("dsm", self.dsm_backbone)):
+            if tuple(backbone.feature_info.reduction()) != (4, 8, 16, 32):
+                raise ValueError("VGEM requires backbone strides (4, 8, 16, 32).")
+            for scale, channels in zip(self.scales, backbone.feature_info.channels()):
+                projection = (nn.Conv2d(channels, out_ch, 1, bias=False)
+                              if channels != out_ch else nn.Identity())
+                # Preserve named projection layers for branch Grad-CAM.
+                setattr(self, f"to256_{modality}_{scale}", projection)
 
-        rgb_c1, rgb_c2, rgb_c3 = self.rgb_backbone.feature_info.channels()
-        dsm_c1, dsm_c2, dsm_c3 = self.dsm_backbone.feature_info.channels()
-
-        # 统一到 out_ch
-        self.to256_rgb_low  = nn.Conv2d(rgb_c1, out_ch, 1, bias=False) if rgb_c1 != out_ch else nn.Identity()
-        self.to256_rgb_mid  = nn.Conv2d(rgb_c2, out_ch, 1, bias=False) if rgb_c2 != out_ch else nn.Identity()
-        self.to256_rgb_high = nn.Conv2d(rgb_c3, out_ch, 1, bias=False) if rgb_c3 != out_ch else nn.Identity()
-
-        self.to256_dsm_low  = nn.Conv2d(dsm_c1, out_ch, 1, bias=False) if dsm_c1 != out_ch else nn.Identity()
-        self.to256_dsm_mid  = nn.Conv2d(dsm_c2, out_ch, 1, bias=False) if dsm_c2 != out_ch else nn.Identity()
-        self.to256_dsm_high = nn.Conv2d(dsm_c3, out_ch, 1, bias=False) if dsm_c3 != out_ch else nn.Identity()
-
-        # 继续保留你原来的融合策略，不再额外改编码端
+        self.vgem = DSMGeometryBranch(out_ch, geometry_windows)
+        self.vegetation_head = VegetationAuxHead(out_ch)
         self.fuse = CBAMFusion(out_ch)
 
     def _adapt_img_size(self, backbone: nn.Module, x: torch.Tensor):
@@ -1114,12 +1098,17 @@ class TwoBranchBackbone(nn.Module):
                 ph, pw = pe.patch_size
                 pe.grid_size = (H // ph, W // pw)
 
-    def _to_nchw(self, feat: torch.Tensor):
-        if feat.ndim == 4 and feat.shape[1] < feat.shape[-1]:
-            feat = feat.permute(0, 3, 1, 2).contiguous()
-        return feat
+    def _features(self, backbone, modality, x):
+        self._adapt_img_size(backbone, x)
+        features = []
+        for scale, channels, feat in zip(self.scales, backbone.feature_info.channels(), backbone(x)):
+            # A wide NCHW feature can have more columns than channels.
+            if feat.shape[1] != channels and feat.shape[-1] == channels:
+                feat = feat.permute(0, 3, 1, 2).contiguous()
+            features.append(getattr(self, f"to256_{modality}_{scale}")(feat))
+        return features
 
-    def forward(self, rgb: torch.Tensor, dsm: torch.Tensor):
+    def forward(self, rgb: torch.Tensor, dsm: torch.Tensor, return_aux=False):
         if dsm.ndim == 3:
             dsm = dsm.unsqueeze(1)
         elif dsm.ndim == 2:
@@ -1127,65 +1116,51 @@ class TwoBranchBackbone(nn.Module):
         elif dsm.ndim == 5:
             dsm = dsm.squeeze(1)
 
-        self._adapt_img_size(self.rgb_backbone, rgb)
-        self._adapt_img_size(self.dsm_backbone, dsm)
+        optical = self._features(self.rgb_backbone, "rgb", rgb)
+        heights = self._features(self.dsm_backbone, "dsm", dsm)
+        heights = self.vgem(dsm, optical, heights)
+        fused = tuple(self.fuse(x, y) for x, y in zip(optical, heights))
+        if self.training and return_aux:
+            return fused, self.vegetation_head(heights[1])
+        return fused
 
-        rgb_low, rgb_mid, rgb_high = self.rgb_backbone(rgb)
-        dsm_low, dsm_mid, dsm_high = self.dsm_backbone(dsm)
-
-        rgb_low, rgb_mid, rgb_high = map(self._to_nchw, (rgb_low, rgb_mid, rgb_high))
-        dsm_low, dsm_mid, dsm_high = map(self._to_nchw, (dsm_low, dsm_mid, dsm_high))
-
-        rgb_low  = self.to256_rgb_low(rgb_low)
-        rgb_mid  = self.to256_rgb_mid(rgb_mid)
-        rgb_high = self.to256_rgb_high(rgb_high)
-
-        dsm_low  = self.to256_dsm_low(dsm_low)
-        dsm_mid  = self.to256_dsm_mid(dsm_mid)
-        dsm_high = self.to256_dsm_high(dsm_high)
-
-        low  = self.fuse(rgb_low,  dsm_low)
-        mid  = self.fuse(rgb_mid,  dsm_mid)
-        high = self.fuse(rgb_high, dsm_high)
-
-        return low, mid, high
 
 class UNetFormer_TwoModal(nn.Module):
-    """
-    最终网络：
-    保留残差版 ManBaBlock，
-    只增加：
-    1) 中间尺度
-    2) skip 门控融合
-    """
+    """Four-scale ConvNeXt, VGEM, bidirectional PAN and a residual Mamba decoder."""
+
     def __init__(self,
                  num_classes: int = 6,
                  decode_channels: int = 128,
                  backbone_name: str = 'convnext_base',
                  last_feat_size: int = 16,
-                 out_ch: int = 256):
+                 out_ch: int = 256,
+                 pretrained: bool = True,
+                 geometry_windows=GEOMETRY_WINDOWS["Potsdam"]):
         super().__init__()
 
         self.encoder = TwoBranchBackbone(
             backbone_name=backbone_name,
-            pretrained=True,
-            out_indices=(0, 1, 3),   # 三尺度
-            out_ch=out_ch
+            pretrained=pretrained,
+            out_ch=out_ch,
+            geometry_windows=geometry_windows,
         )
-
         self.path_aggregation = PathAggregationNetwork(channels=out_ch)
-
         self.decoder = PMDecoder(
             in_chs_low=out_ch,
             in_chs_mid=out_ch,
+            in_chs_deep=out_ch,
             in_chs_high=out_ch,
             decoder_channels=decode_channels,
             num_classes=num_classes,
             last_feat_size=last_feat_size
         )
 
-    def forward(self, rgb: torch.Tensor, dsm: torch.Tensor, mode=None):
-        low, mid, high = self.encoder(rgb, dsm)
-        low, mid, high = self.path_aggregation(low, mid, high)
-        out = self.decoder(low, mid, high)
-        return F.interpolate(out, size=rgb.shape[-2:], mode='bilinear', align_corners=False)
+    def forward(self, rgb: torch.Tensor, dsm: torch.Tensor, mode=None, *, return_aux=False):
+        """Opt in to stride-8 vegetation logits during training only."""
+        with_aux = self.training and return_aux
+        features = self.encoder(rgb, dsm, return_aux=with_aux)
+        if with_aux:
+            features, vegetation = features
+        out = self.decoder(*self.path_aggregation(*features))
+        logits = F.interpolate(out, size=rgb.shape[-2:], mode='bilinear', align_corners=False)
+        return (logits, vegetation) if with_aux else logits

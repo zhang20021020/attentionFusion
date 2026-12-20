@@ -71,7 +71,7 @@ elif DATASET == 'Potsdam':
     DSM_FOLDER = MAIN_FOLDER + '1_DSM_normalisation/dsm_potsdam_{}_normalized_lastools.jpg'
     LABEL_FOLDER = MAIN_FOLDER + '5_Labels_for_participants/top_potsdam_{}_label.tif'
     ERODED_FOLDER = MAIN_FOLDER + '5_Labels_for_participants_no_Boundary/top_potsdam_{}_label_noBoundary.tif'
-    VIS_WEIGHT_PATH = os.environ.get("VIS_WEIGHT_PATH", "/home/zhangben/mamba/attentionFusion/resultsp/UNetformer_epoch26_0.8528.pth")
+    VIS_WEIGHT_PATH = os.environ.get("VIS_WEIGHT_PATH", "")
 else:
     raise ValueError("VIS_DATASET must be either 'Vaihingen' or 'Potsdam'.")
 

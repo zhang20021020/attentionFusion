@@ -19,6 +19,8 @@ from torch.autograd import Variable
 from IPython.display import clear_output
 # from UNetFormer_MMSAM import UNetFormer as MFNet
 from DoubleSwinMambnClean import UNetFormer_TwoModal as MFNet
+from dsm_geometry import GEOMETRY_WINDOWS
+from vegetation_supervision import VEGETATION_WEIGHT, vegetation_cross_entropy
 from train_logs import export_train_metrics, print_metrics
 try:
     from urllib.request import URLopener
@@ -50,7 +52,8 @@ print("torch sees {} GPUs".format(torch.cuda.device_count()))
 print("Current device:", torch.cuda.current_device())
 print("Device name:", torch.cuda.get_device_name(torch.cuda.current_device()))
 
-net = MFNet(num_classes=N_CLASSES).cuda()
+net = MFNet(num_classes=N_CLASSES, pretrained=MODE == "Train",
+            geometry_windows=GEOMETRY_WINDOWS[DATASET]).cuda()
 
 params = 0
 for name, param in net.named_parameters():
@@ -79,7 +82,7 @@ if MODE == "Train":
         metrics_row = export_train_metrics(
             model=net,
             csv_path=metrics_csv,
-            model_name="mamba_opt002",
+            model_name="mamba_opt002_vgem_4scale",
             dataset_name=DATASET,
             image_size=WINDOW_SIZE,
             batch_size=int(os.environ.get("TRAIN_METRICS_BATCH_SIZE", "1")),
@@ -140,6 +143,7 @@ def test(net, test_ids, all=False, stride=WINDOW_SIZE[0], batch_size=BATCH_SIZE,
 
     with torch.no_grad():
         for img, dsm, gt, gt_e in zip(test_images, test_dsms, test_labels, eroded_labels) :
+            dsm = normalize_dsm(dsm)
             pred = np.zeros(img.shape[:2] + (N_CLASSES,))
 
             total = count_sliding_window(img, step=stride, window_size=window_size) // batch_size
@@ -149,9 +153,6 @@ def test(net, test_ids, all=False, stride=WINDOW_SIZE[0], batch_size=BATCH_SIZE,
                 image_patches = np.asarray(image_patches)
                 image_patches = Variable(torch.from_numpy(image_patches).cuda(), volatile=True)
 
-                min = np.min(dsm)
-                max = np.max(dsm)
-                dsm = (dsm - min) / (max - min)
                 dsm_patches = [np.copy(dsm[x:x + w, y:y + h]) for x, y, w, h in coords]
                 dsm_patches = np.asarray(dsm_patches)
                 dsm_patches = Variable(torch.from_numpy(dsm_patches).cuda(), volatile=True)
@@ -196,8 +197,9 @@ def train(net, optimizer, epochs, scheduler=None, weights=WEIGHTS, save_epoch=1)
         for batch_idx, (data, dsm, target) in enumerate(train_loader):
             data, dsm, target = Variable(data.cuda()), Variable(dsm.cuda()), Variable(target.cuda())
             optimizer.zero_grad()
-            output = net(data, dsm, mode='Train')
+            output, vegetation = net(data, dsm, mode='Train', return_aux=True)
             loss = CrossEntropy2d(output, target, weight=weights)
+            loss = loss + VEGETATION_WEIGHT * vegetation_cross_entropy(vegetation, target)
             loss.backward()
             optimizer.step()
 
@@ -236,8 +238,11 @@ if MODE == 'Train':
     train(net, optimizer, epochs, scheduler, weights=WEIGHTS, save_epoch=save_epoch)
 
 elif MODE == 'Test':
+    checkpoint = os.environ.get("TEST_WEIGHT_PATH")
+    if not checkpoint:
+        raise ValueError("Set TEST_WEIGHT_PATH to a four-scale VGEM checkpoint.")
+    net.load_state_dict(torch.load(checkpoint, map_location="cpu"))
     if DATASET == 'Vaihingen':
-        net.load_state_dict(torch.load('./resultsv/UNetformer_epoch31_0.8423784622411172'), strict=False)
         net.eval()
         MIoU, all_preds, all_gts = test(net, test_ids, all=True, stride=32)
         print("MIoU: ", MIoU)
@@ -246,7 +251,6 @@ elif MODE == 'Test':
             io.imsave('./resultsv/inference_UNetFormer_{}_tile_{}.png'.format('huge', id_), img)
 
     elif DATASET == 'Potsdam':
-        net.load_state_dict(torch.load('./resultsp/UNetformer_epoch36_0.8526.pth'), strict=False)
         net.eval()
         MIoU, all_preds, all_gts = test(net, test_ids, all=True, stride=32)
         print("MIoU: ", MIoU)

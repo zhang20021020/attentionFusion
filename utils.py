@@ -190,9 +190,7 @@ class ISPRS_dataset(torch.utils.data.Dataset):
         else:
             # DSM is normalized in [0, 1]
             dsm = np.asarray(io.imread(self.dsm_files[random_idx]), dtype='float32')
-            min = np.min(dsm)
-            max = np.max(dsm)
-            dsm = (dsm - min) / (max - min)
+            dsm = normalize_dsm(dsm)
             if self.cache:
                 self.dsm_cache_[random_idx] = dsm
 
@@ -237,6 +235,12 @@ class ISPRS_dataset(torch.utils.data.Dataset):
 
 
 # Utils
+def normalize_dsm(dsm):
+    """Normalize once per tile, including constant-height tiles."""
+    low, high = np.min(dsm), np.max(dsm)
+    return (dsm - low) / (high - low + 1e-6)
+
+
 def set_seed(seed=42):
     import random
     random.seed(seed)

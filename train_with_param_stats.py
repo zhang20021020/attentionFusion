@@ -19,6 +19,8 @@ from torch.autograd import Variable
 from IPython.display import clear_output
 # from UNetFormer_MMSAM import UNetFormer as MFNet
 from DoubleSwinMambnClean import UNetFormer_TwoModal as MFNet
+from dsm_geometry import GEOMETRY_WINDOWS
+from vegetation_supervision import VEGETATION_WEIGHT, vegetation_cross_entropy
 try:
     from urllib.request import URLopener
 except ImportError:
@@ -49,15 +51,16 @@ print("torch sees {} GPUs".format(torch.cuda.device_count()))
 print("Current device:", torch.cuda.current_device())
 print("Device name:", torch.cuda.get_device_name(torch.cuda.current_device()))
 
-net = MFNet(num_classes=N_CLASSES).cuda()
+net = MFNet(num_classes=N_CLASSES, pretrained=MODE == "Train",
+            geometry_windows=GEOMETRY_WINDOWS[DATASET]).cuda()
 
 
 # ============================================================
 # 参数量统计功能
 # 适配当前 UNetFormer_TwoModal:
 #   encoder.rgb_backbone / encoder.dsm_backbone
-#   encoder.to256_* / encoder.fuse
-#   decoder.low_proj / mid_proj / high_proj / b3 / fuse_mid / fuse_low / seg_head
+#   encoder.to256_* / encoder.vgem / encoder.vegetation_head / encoder.fuse
+#   decoder projections / b3 / gated skips / seg_head
 # 运行后会在当前目录保存 params.csv
 # ============================================================
 def _count_params(module, trainable_only=False):
@@ -155,15 +158,17 @@ def summarize_model_params(model, save_path="./params.csv"):
     encoder_non_backbone = encoder_total - rgb_backbone_total - dsm_backbone_total
     add_row("encoder_non_backbone", encoder_non_backbone)
 
-    # 5. RGB / DSM 三尺度通道投影层
+    # 5. RGB / DSM 四尺度通道投影层
     rgb_proj_paths = [
         "encoder.to256_rgb_low",
         "encoder.to256_rgb_mid",
+        "encoder.to256_rgb_deep",
         "encoder.to256_rgb_high",
     ]
     dsm_proj_paths = [
         "encoder.to256_dsm_low",
         "encoder.to256_dsm_mid",
+        "encoder.to256_dsm_deep",
         "encoder.to256_dsm_high",
     ]
 
@@ -173,15 +178,21 @@ def summarize_model_params(model, save_path="./params.csv"):
     add_row("dsm_projection_layers", dsm_proj_total)
 
     # 6. encoder 融合模块，例如 CBAMFusion
+    add_row("vgem_geometry", encoder.vgem)
+    add_row("vgem_vegetation_head", encoder.vegetation_head)
+    add_row("path_aggregation", model.path_aggregation)
     add_row("encoder_fusion_module", _get_module(model, "encoder.fuse"))
 
     # 7. decoder 细分模块
     decoder_parts = [
         ("decoder_low_proj", "decoder.low_proj"),
         ("decoder_mid_proj", "decoder.mid_proj"),
+        ("decoder_deep_proj", "decoder.deep_proj"),
         ("decoder_high_proj", "decoder.high_proj"),
         ("decoder_mamba_block_b3", "decoder.b3"),
-        ("decoder_up_high_to_mid", "decoder.up_high_to_mid"),
+        ("decoder_up_high_to_deep", "decoder.up_high_to_deep"),
+        ("decoder_up_deep_to_mid", "decoder.up_deep_to_mid"),
+        ("decoder_skip_fuse_deep", "decoder.fuse_deep"),
         ("decoder_up_mid_to_low", "decoder.up_mid_to_low"),
         ("decoder_skip_fuse_mid", "decoder.fuse_mid"),
         ("decoder_skip_fuse_low", "decoder.fuse_low"),
@@ -191,9 +202,9 @@ def summarize_model_params(model, save_path="./params.csv"):
         add_row(name, _get_module(model, path))
 
     # 8. 其他参数：理论上当前模型一般为 0；如果不为 0，说明还有未统计到的模块
-    counted_major = encoder_total + _count_params(decoder)
+    counted_major = encoder_total + _count_params(model.path_aggregation) + _count_params(decoder)
     other_params = total_params - counted_major
-    add_row("others_not_in_encoder_decoder", other_params)
+    add_row("others_not_in_encoder_pan_decoder", other_params)
 
     # 9. 优化器实际可训练参数量参考
     add_row("optimizer_trainable_total", trainable_params)
@@ -279,6 +290,7 @@ def test(net, test_ids, all=False, stride=WINDOW_SIZE[0], batch_size=BATCH_SIZE,
 
     with torch.no_grad():
         for img, dsm, gt, gt_e in zip(test_images, test_dsms, test_labels, eroded_labels) :
+            dsm = normalize_dsm(dsm)
             pred = np.zeros(img.shape[:2] + (N_CLASSES,))
 
             total = count_sliding_window(img, step=stride, window_size=window_size) // batch_size
@@ -288,9 +300,6 @@ def test(net, test_ids, all=False, stride=WINDOW_SIZE[0], batch_size=BATCH_SIZE,
                 image_patches = np.asarray(image_patches)
                 image_patches = Variable(torch.from_numpy(image_patches).cuda(), volatile=True)
 
-                min = np.min(dsm)
-                max = np.max(dsm)
-                dsm = (dsm - min) / (max - min)
                 dsm_patches = [np.copy(dsm[x:x + w, y:y + h]) for x, y, w, h in coords]
                 dsm_patches = np.asarray(dsm_patches)
                 dsm_patches = Variable(torch.from_numpy(dsm_patches).cuda(), volatile=True)
@@ -335,8 +344,9 @@ def train(net, optimizer, epochs, scheduler=None, weights=WEIGHTS, save_epoch=1)
         for batch_idx, (data, dsm, target) in enumerate(train_loader):
             data, dsm, target = Variable(data.cuda()), Variable(dsm.cuda()), Variable(target.cuda())
             optimizer.zero_grad()
-            output = net(data, dsm, mode='Train')
+            output, vegetation = net(data, dsm, mode='Train', return_aux=True)
             loss = CrossEntropy2d(output, target, weight=weights)
+            loss = loss + VEGETATION_WEIGHT * vegetation_cross_entropy(vegetation, target)
             loss.backward()
             optimizer.step()
 
@@ -375,8 +385,11 @@ if MODE == 'Train':
     train(net, optimizer, epochs, scheduler, weights=WEIGHTS, save_epoch=save_epoch)
 
 elif MODE == 'Test':
+    checkpoint = os.environ.get("TEST_WEIGHT_PATH")
+    if not checkpoint:
+        raise ValueError("Set TEST_WEIGHT_PATH to a four-scale VGEM checkpoint.")
+    net.load_state_dict(torch.load(checkpoint, map_location="cpu"))
     if DATASET == 'Vaihingen':
-        net.load_state_dict(torch.load('./resultsv/UNetformer_epoch31_0.8423784622411172'), strict=False)
         net.eval()
         MIoU, all_preds, all_gts = test(net, test_ids, all=True, stride=32)
         print("MIoU: ", MIoU)
@@ -385,7 +398,6 @@ elif MODE == 'Test':
             io.imsave('./resultsv/inference_UNetFormer_{}_tile_{}.png'.format('huge', id_), img)
 
     elif DATASET == 'Potsdam':
-        net.load_state_dict(torch.load('./resultsp/UNetformer_epoch36_0.8640.pth'), strict=False)
         net.eval()
         MIoU, all_preds, all_gts = test(net, test_ids, all=True, stride=32)
         print("MIoU: ", MIoU)
