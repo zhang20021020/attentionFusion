@@ -14,6 +14,8 @@ from utils2 import (
     DSM_FOLDER,
     LABEL_FOLDER,
     N_CLASSES,
+    USE_CGHF,
+    MAMBA_MODEL,
     VIS_CAM_SCALE,
     VIS_IDS,
     VIS_MAX_PATCHES,
@@ -46,8 +48,8 @@ def extract_state_dict(checkpoint):
 def load_opt002_weights(model, weight_path, device):
     if not weight_path:
         raise ValueError(
-            "VIS_WEIGHT_PATH is empty. Set it to a four-scale VGEM checkpoint, for example: "
-            "VIS_WEIGHT_PATH=./resultsp/UNetformer_epochXX_XXXX.pth python train2.py"
+            f"VIS_WEIGHT_PATH is empty. Set it to a {MAMBA_MODEL} checkpoint, for example: "
+            f"VIS_WEIGHT_PATH=./resultsp/{MAMBA_MODEL}_epochXX_XXXX python train2.py"
         )
     if not os.path.isfile(weight_path):
         raise FileNotFoundError("Visualization checkpoint not found: {}".format(weight_path))
@@ -231,7 +233,8 @@ def main():
 
     device = torch.device("cuda:0")
     model = UNetFormer_TwoModal(
-        num_classes=N_CLASSES, pretrained=False, geometry_windows=GEOMETRY_WINDOWS[DATASET]
+        num_classes=N_CLASSES, pretrained=False, use_cghf=USE_CGHF,
+        geometry_windows=GEOMETRY_WINDOWS[DATASET]
     ).to(device)
     print("[*] Loading mamba_opt002 weights: {}".format(VIS_WEIGHT_PATH))
     load_opt002_weights(model, VIS_WEIGHT_PATH, device)

@@ -12,6 +12,7 @@ from mamba_ssm import Mamba
 from PyramidMamba import ManBaBlock
 from dsm_geometry import DSMGeometryBranch, GEOMETRY_WINDOWS
 from vegetation_supervision import VegetationAuxHead
+from category_guidance import CGHF, CategoryGuidedPAN, CategoryPrediction
 import copy
 
 class Norm2d(nn.Module):
@@ -397,7 +398,7 @@ class CBAMFusion(nn.Module):
             nn.Sigmoid()
         )
 
-    def forward(self, rgb, dsm):
+    def forward(self, rgb, dsm, *, return_parts=False):
         B, C, H, W = rgb.shape
         # —— 通道注意力部分 ——
         rgb_pool = rgb.view(B, C, -1).mean(-1)
@@ -412,8 +413,8 @@ class CBAMFusion(nn.Module):
         avg_pool = (rgb + dsm) * 0.5                                   # [B,C,H,W]
         pool_cat = torch.cat([max_pool.mean(1,True), avg_pool.mean(1,True)], dim=1)  # [B,2,H,W]
         sp_gate = self.spatial_conv(pool_cat)                         # [B,1,H,W]
-        out = sp_gate * rgb_c + (1-sp_gate) * dsm_c
-        return out
+        parts = sp_gate * rgb_c, (1 - sp_gate) * dsm_c
+        return parts if return_parts else parts[0] + parts[1]
 
 class DynamicConvFusion(nn.Module):
     def __init__(self, channels, kernel_size=3, reduction=16):
@@ -879,7 +880,7 @@ class PathAggregationNetwork(nn.Module):
     The top-down path propagates deep semantics to shallow features. The
     bottom-up path then sends localization details back to deep features.
     """
-    def __init__(self, channels=256):
+    def __init__(self, channels=256, category_classes=None):
         super().__init__()
 
         self.lateral_low = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
@@ -899,6 +900,13 @@ class PathAggregationNetwork(nn.Module):
         self.bottom_up_high = self._refine_block(channels)
 
         self.apply(self._init_weights)
+        # N2 = P2. Only the N3/N4/N5 transfers need gates and top-down mixing.
+        self.category_pan = None
+        if category_classes is not None:
+            self.category_pan = CategoryGuidedPAN(channels, category_classes, levels=3)
+            self.pan_heads = nn.ModuleList(
+                CategoryPrediction(channels, category_classes) for _ in range(4)
+            )
 
     @staticmethod
     def _refine_block(channels):
@@ -927,7 +935,7 @@ class PathAggregationNetwork(nn.Module):
             )
         return source
 
-    def forward(self, low, mid, deep, high):
+    def forward(self, low, mid, deep, high, *, categories=None):
         c_low = self.lateral_low(low)
         c_mid = self.lateral_mid(mid)
         c_deep = self.lateral_deep(deep)
@@ -937,17 +945,19 @@ class PathAggregationNetwork(nn.Module):
         p_mid = self.top_down_mid(c_mid + self._resize_like(p_deep, c_mid))
         p_low = self.top_down_low(c_low + self._resize_like(p_mid, c_low))
 
-        n_mid = self.bottom_up_mid(
-            p_mid + self._resize_like(self.down_low(p_low), p_mid)
+        guidance = self.category_pan(categories[1:]) if self.category_pan is not None else None
+        outputs = [p_low]
+        transfers = (
+            (p_mid, self.down_low, self.bottom_up_mid),
+            (p_deep, self.down_mid, self.bottom_up_deep),
+            (p_high, self.down_deep, self.bottom_up_high),
         )
-        n_deep = self.bottom_up_deep(
-            p_deep + self._resize_like(self.down_mid(n_mid), p_deep)
-        )
-        n_high = self.bottom_up_high(
-            p_high + self._resize_like(self.down_deep(n_deep), p_high)
-        )
-
-        return p_low, n_mid, n_deep, n_high
+        for level, (local, down, refine) in enumerate(transfers):
+            transfer = self._resize_like(down(outputs[-1]), local)
+            if guidance is not None:
+                transfer = self.category_pan.gate(transfer, guidance[level], level)
+            outputs.append(refine(local + transfer))
+        return tuple(outputs)
 
     @staticmethod
     def _init_weights(module):
@@ -1059,7 +1069,8 @@ class TwoBranchBackbone(nn.Module):
                  out_indices=(0, 1, 2, 3),
                  out_ch=256,
                  weight_path='/home/zhangben/mamba/attentionFusion/weights/convnext/convnext_base.pth',
-                 geometry_windows=GEOMETRY_WINDOWS["Potsdam"]):
+                 geometry_windows=GEOMETRY_WINDOWS["Potsdam"],
+                 category_classes=None):
         super().__init__()
 
         config = dict(
@@ -1083,6 +1094,7 @@ class TwoBranchBackbone(nn.Module):
         self.vgem = DSMGeometryBranch(out_ch, geometry_windows)
         self.vegetation_head = VegetationAuxHead(out_ch)
         self.fuse = CBAMFusion(out_ch)
+        self.cghf = CGHF(out_ch, category_classes) if category_classes is not None else None
 
     def _adapt_img_size(self, backbone: nn.Module, x: torch.Tensor):
         m = getattr(backbone, 'model', backbone)
@@ -1119,14 +1131,20 @@ class TwoBranchBackbone(nn.Module):
         optical = self._features(self.rgb_backbone, "rgb", rgb)
         heights = self._features(self.dsm_backbone, "dsm", dsm)
         heights = self.vgem(dsm, optical, heights)
-        fused = tuple(self.fuse(x, y) for x, y in zip(optical, heights))
-        if self.training and return_aux:
-            return fused, self.vegetation_head(heights[1])
-        return fused
+        with_aux = self.training and return_aux
+        if self.cghf is not None:
+            parts = [self.fuse(x, y, return_parts=True) for x, y in zip(optical, heights)]
+            fused, categories, auxiliary = self.cghf(optical, heights, parts, with_aux)
+        else:
+            fused = tuple(self.fuse(x, y) for x, y in zip(optical, heights))
+            categories, auxiliary = None, {}
+        if with_aux:
+            auxiliary["vegetation"] = self.vegetation_head(heights[1])
+        return fused, categories, auxiliary
 
 
 class UNetFormer_TwoModal(nn.Module):
-    """Four-scale ConvNeXt, VGEM, bidirectional PAN and a residual Mamba decoder."""
+    """Four-scale ConvNeXt, VGEM, CGHF-guided PAN and a residual Mamba decoder."""
 
     def __init__(self,
                  num_classes: int = 6,
@@ -1135,16 +1153,19 @@ class UNetFormer_TwoModal(nn.Module):
                  last_feat_size: int = 16,
                  out_ch: int = 256,
                  pretrained: bool = True,
-                 geometry_windows=GEOMETRY_WINDOWS["Potsdam"]):
+                 geometry_windows=GEOMETRY_WINDOWS["Potsdam"],
+                 use_cghf: bool = True):
         super().__init__()
 
+        category_classes = num_classes if use_cghf else None
         self.encoder = TwoBranchBackbone(
             backbone_name=backbone_name,
             pretrained=pretrained,
             out_ch=out_ch,
             geometry_windows=geometry_windows,
+            category_classes=category_classes,
         )
-        self.path_aggregation = PathAggregationNetwork(channels=out_ch)
+        self.path_aggregation = PathAggregationNetwork(out_ch, category_classes)
         self.decoder = PMDecoder(
             in_chs_low=out_ch,
             in_chs_mid=out_ch,
@@ -1156,11 +1177,14 @@ class UNetFormer_TwoModal(nn.Module):
         )
 
     def forward(self, rgb: torch.Tensor, dsm: torch.Tensor, mode=None, *, return_aux=False):
-        """Opt in to stride-8 vegetation logits during training only."""
+        """Training auxiliaries are a dict with CGHF, or vegetation logits without it."""
         with_aux = self.training and return_aux
-        features = self.encoder(rgb, dsm, return_aux=with_aux)
-        if with_aux:
-            features, vegetation = features
-        out = self.decoder(*self.path_aggregation(*features))
+        features, categories, auxiliary = self.encoder(rgb, dsm, return_aux=with_aux)
+        pyramid = self.path_aggregation(*features, categories=categories)
+        if with_aux and categories is not None:
+            auxiliary["pan"] = [head(x) for head, x in zip(self.path_aggregation.pan_heads, pyramid)]
+        out = self.decoder(*pyramid)
         logits = F.interpolate(out, size=rgb.shape[-2:], mode='bilinear', align_corners=False)
-        return (logits, vegetation) if with_aux else logits
+        if not with_aux:
+            return logits
+        return logits, auxiliary if categories is not None else auxiliary["vegetation"]

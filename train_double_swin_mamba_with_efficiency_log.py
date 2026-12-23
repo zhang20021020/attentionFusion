@@ -25,7 +25,7 @@ from IPython.display import clear_output
 # from UNetFormer_MMSAM import UNetFormer as MFNet
 from DoubleSwinMambnClean import UNetFormer_TwoModal as MFNet
 from dsm_geometry import GEOMETRY_WINDOWS
-from vegetation_supervision import VEGETATION_WEIGHT, vegetation_cross_entropy
+from segmentation_loss import segmentation_loss
 try:
     from urllib.request import URLopener
 except ImportError:
@@ -251,7 +251,7 @@ def benchmark_inference(model, input_size, batch_size=1, warmup=10, iters=50, cs
 
 # 每次运行生成独立日志目录，避免覆盖旧实验
 RUN_ID = datetime.now().strftime('%Y%m%d_%H%M%S')
-LOG_DIR = os.path.join('./logs', f'{MODEL}_{DATASET}_{RUN_ID}')
+LOG_DIR = os.path.join('./logs', f'{MAMBA_MODEL}_{DATASET}_{RUN_ID}')
 os.makedirs(LOG_DIR, exist_ok=True)
 
 PARAM_CSV = os.path.join(LOG_DIR, 'params.csv')
@@ -270,7 +270,7 @@ print("Current device:", torch.cuda.current_device())
 print("Device name:", torch.cuda.get_device_name(torch.cuda.current_device()))
 
 net = MFNet(num_classes=N_CLASSES, pretrained=MODE == "Train",
-            geometry_windows=GEOMETRY_WINDOWS[DATASET]).cuda()
+            geometry_windows=GEOMETRY_WINDOWS[DATASET], use_cghf=USE_CGHF).cuda()
 
 
 # ============================================================
@@ -399,6 +399,10 @@ def summarize_model_params(model, save_path="./params.csv"):
     # 6. encoder 融合模块，例如 CBAMFusion
     add_row("vgem_geometry", encoder.vgem)
     add_row("vgem_vegetation_head", encoder.vegetation_head)
+    if encoder.cghf is not None:
+        add_row("cghf_modality_heads_and_fusion", encoder.cghf)
+        add_row("cghf_pan_guidance", model.path_aggregation.category_pan)
+        add_row("cghf_pan_heads", model.path_aggregation.pan_heads)
     add_row("path_aggregation", model.path_aggregation)
     add_row("encoder_fusion_module", _get_module(model, "encoder.fuse"))
 
@@ -585,9 +589,8 @@ def train(net, optimizer, epochs, scheduler=None, weights=WEIGHTS, save_epoch=1)
             iter_start_time = time.time()
 
             optimizer.zero_grad()
-            output, vegetation = net(data, dsm, mode='Train', return_aux=True)
-            loss = CrossEntropy2d(output, target, weight=weights)
-            loss = loss + VEGETATION_WEIGHT * vegetation_cross_entropy(vegetation, target)
+            output, auxiliary = net(data, dsm, mode='Train', return_aux=True)
+            loss, components = segmentation_loss(output, auxiliary, target, weight=weights)
             loss.backward()
             optimizer.step()
 
@@ -605,6 +608,7 @@ def train(net, optimizer, epochs, scheduler=None, weights=WEIGHTS, save_epoch=1)
             # 每 100 次 iteration 记录一次显存，避免日志过大
             if iter_ % 100 == 0:
                 clear_output()
+                print("Loss components", {k: round(v.item(), 5) for k, v in components.items()})
                 mem = get_cuda_memory()
                 rgb  = np.asarray(255 * np.transpose(data.data.cpu().numpy()[0], (1, 2, 0)), dtype='uint8')
                 pred = np.argmax(output.data.cpu().numpy()[0], axis=0)
@@ -637,6 +641,7 @@ def train(net, optimizer, epochs, scheduler=None, weights=WEIGHTS, save_epoch=1)
                     }
                 )
 
+            del auxiliary, components
             iter_ += 1
             del data, dsm, target, output, loss
 
@@ -678,9 +683,9 @@ def train(net, optimizer, epochs, scheduler=None, weights=WEIGHTS, save_epoch=1)
             print("Test time: {:.3f} seconds".format(test_time - train_time))
             if MIoU > MIoU_best:
                 if DATASET == 'Vaihingen':
-                    torch.save(net.state_dict(), './resultsv/{}_epoch{}_{}'.format(MODEL, e, MIoU))
+                    torch.save(net.state_dict(), './resultsv/{}_epoch{}_{}'.format(MAMBA_MODEL, e, MIoU))
                 elif DATASET == 'Potsdam':
-                    torch.save(net.state_dict(), './resultsp/{}_epoch{}_{}'.format(MODEL, e, MIoU))
+                    torch.save(net.state_dict(), './resultsp/{}_epoch{}_{}'.format(MAMBA_MODEL, e, MIoU))
                 MIoU_best = MIoU
     print('MIoU_best: ', MIoU_best)
 
@@ -692,7 +697,7 @@ if MODE == 'Train':
 elif MODE == 'Test':
     checkpoint = os.environ.get("TEST_WEIGHT_PATH")
     if not checkpoint:
-        raise ValueError("Set TEST_WEIGHT_PATH to a four-scale VGEM checkpoint.")
+        raise ValueError(f"Set TEST_WEIGHT_PATH to a {MAMBA_MODEL} checkpoint.")
     net.load_state_dict(torch.load(checkpoint, map_location="cpu"))
     if DATASET == 'Vaihingen':
         net.eval()

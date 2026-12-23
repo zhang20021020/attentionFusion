@@ -39,6 +39,9 @@ invert_palette = {v: k for k, v in palette.items()}
 
 MODEL = 'UNetformer'
 # MODEL = 'FTUNetformer'
+# Set USE_CGHF=0 to load the earlier four-scale VGEM-only checkpoints.
+USE_CGHF = os.environ.get("USE_CGHF", "1") != "0"
+MAMBA_MODEL = "mamba_opt002_cghf_vgem_4scale" if USE_CGHF else "mamba_opt002_vgem_4scale"
 MODE = 'Train'
 # MODE = 'Test'
 # DATASET = 'Vaihingen'
@@ -73,7 +76,7 @@ elif DATASET == 'Potsdam':
     LABEL_FOLDER = MAIN_FOLDER + '5_Labels_for_participants/top_potsdam_{}_label.tif'
     ERODED_FOLDER = MAIN_FOLDER + '5_Labels_for_participants_no_Boundary/top_potsdam_{}_label_noBoundary.tif'
 
-print(MODEL + ', ' + MODE + ', ' + DATASET + ', IF_SAM: ' + str(IF_SAM) + ', WINDOW_SIZE: ', WINDOW_SIZE,
+print(MAMBA_MODEL + ', ' + MODE + ', ' + DATASET + ', IF_SAM: ' + str(IF_SAM) + ', WINDOW_SIZE: ', WINDOW_SIZE,
       ', BATCH_SIZE: ' + str(BATCH_SIZE), ', Stride_Size: ', str(Stride_Size),
       ', epochs: ' + str(epochs), ', save_epoch: ', str(save_epoch), )
 

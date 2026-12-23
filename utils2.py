@@ -39,6 +39,9 @@ invert_palette = {v: k for k, v in palette.items()}
 
 MODEL = 'UNetformer'
 # MODEL = 'FTUNetformer'
+# Set USE_CGHF=0 to load the earlier four-scale VGEM-only checkpoints.
+USE_CGHF = os.environ.get("USE_CGHF", "1") != "0"
+MAMBA_MODEL = "mamba_opt002_cghf_vgem_4scale" if USE_CGHF else "mamba_opt002_vgem_4scale"
 MODE = 'VIS'
 DATASET = os.environ.get("VIS_DATASET", "Potsdam")
 IF_SAM = True
@@ -85,7 +88,7 @@ VIS_IDS = [
     if item.strip()
 ]
 
-print(MODEL + ', ' + MODE + ', ' + DATASET + ', IF_SAM: ' + str(IF_SAM) + ', WINDOW_SIZE: ', WINDOW_SIZE,
+print(MAMBA_MODEL + ', ' + MODE + ', ' + DATASET + ', IF_SAM: ' + str(IF_SAM) + ', WINDOW_SIZE: ', WINDOW_SIZE,
       ', BATCH_SIZE: ' + str(BATCH_SIZE), ', Stride_Size: ', str(Stride_Size),
       ', epochs: ' + str(epochs), ', save_epoch: ', str(save_epoch), )
 
